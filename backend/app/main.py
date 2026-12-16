@@ -16,15 +16,29 @@ from app.routers.jobs import router as jobs_router
 from app.routers.job_discovery import router as job_discovery_router
 from app.routers.applications import router as applications_router
 from app.routers.interview import router as interviews_router
-from app.routers.notifications import router as notifications_router
+from app.routers.notifications import router as notifications_router 
+from app.routers.resumes import router as resume_analysis_router
 from app.core.auth import get_current_user
 from app.core.auth import  require_role
 from app.models.user import UserRole
-
+from contextlib import asynccontextmanager
+from app.services.ai.groq_client import create_groq_client
 #from sqlalchemy import func, select
 #from app.models.user import User
 from app.models import User, CandidateProfile, Resume,Experience,Education,Skill,Certification,Project,CareerInterest,Company,RecruiterCompany,Job
-app=FastAPI()
+
+@asynccontextmanager # start the application async resource lifecycle 
+async def lifespan(app: FastAPI):
+    # Application startup
+    groq_client = create_groq_client() #application startup
+    app.state.groq_client = groq_client # app.state stores the groq client object 
+
+    try:
+        yield
+    finally:
+        # Application shutdown
+        await groq_client.close()
+app = FastAPI(lifespan=lifespan)
 app.include_router(auth_router)
 app.include_router(users_router)
 app.include_router(candidate_profile_router)
@@ -42,6 +56,7 @@ app.include_router(job_discovery_router)
 app.include_router(applications_router)
 app.include_router(interviews_router)
 app.include_router(notifications_router)
+app.include_router(resume_analysis_router)
 @app.get("/")
 def root():
     return {"message": "Welcome to CareerFlow Backend!"}

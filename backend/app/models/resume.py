@@ -4,6 +4,8 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.core.base import Base
 from app.models.candidate_profile import CandidateProfile
 from app.models.applications import Application
+from app.models.resume_analysis import ResumeAnalysis
+from app.models.resume_quality import ResumeQuality
 
 class Resume(Base):
     __tablename__ = "resumes"
@@ -70,3 +72,12 @@ class Resume(Base):
     applications: Mapped["Application"] = relationship(
         back_populates="resume",
     )
+    analyses: Mapped[list["ResumeAnalysis"]] = relationship(
+    back_populates="resume",
+    cascade="all, delete-orphan",    
+)
+    quality_evaluations: Mapped[list["ResumeQuality"]] = relationship(
+    back_populates="resume",
+    cascade="all, delete-orphan",
+)
+    

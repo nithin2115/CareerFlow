@@ -8,3 +8,11 @@ JWT_ACCESS_TOKEN_EXPIRE_MINUTES = int(
 )
 if not JWT_SECRET_KEY:
     raise RuntimeError("JWT_SECRET_KEY is not configured")
+
+# Groq AI Configuration
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+
+GROQ_MODEL = os.getenv(
+    "GROQ_MODEL",
+    "openai/gpt-oss-20b"
+)

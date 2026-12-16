@@ -12,6 +12,6 @@ from app.models.recruiter_company import RecruiterCompany,MembershipStatus,Compa
 from app.models.jobs import Job,EmploymentType,WorkArrangement,JobStatus
 from app.models.interviews import Interview
 from app.models.notification import Notification,NotificationType
+from app.models.resume_quality import ResumeQuality
 
-
-__all__ = ["User", "CandidateProfile", "Resume","Experience","Education","Skill","Certification","Project","CareerInterest","Company", "RecruiterCompany", "Job","MembershipStatus","CompanyMembershipRole","EmploymentType","WorkArrangement","JobStatus","Interview","Notification","NotificationType"]
+__all__ = ["User", "CandidateProfile", "Resume","Experience","Education","Skill","Certification","Project","CareerInterest","Company", "RecruiterCompany", "Job","MembershipStatus","CompanyMembershipRole","EmploymentType","WorkArrangement","JobStatus","Interview","Notification","NotificationType","ResumeQuality"]
