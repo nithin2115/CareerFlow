@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
     from app.models.resume import Resume
     from app.models.resume_quality import ResumeQuality
+    from app.models.resume_ats_analysis import ResumeATSAnalysis 
 
 class ResumeAnalysis(Base):
     __tablename__ = "resume_analyses"
@@ -71,4 +72,12 @@ class ResumeAnalysis(Base):
     back_populates="analysis",
     cascade="all, delete-orphan",
     uselist=False,
+    )
+
+    ats_evaluation: Mapped["ResumeATSAnalysis"] = relationship(
+    "ResumeATSAnalysis",
+    back_populates="analysis",
+    cascade="all, delete-orphan",
+    uselist=False,
 )
+   

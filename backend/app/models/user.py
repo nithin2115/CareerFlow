@@ -1,4 +1,4 @@
-from sqlalchemy import Integer,String,Enum,Boolean,DateTime,func
+from sqlalchemy import Integer,String,Enum,Boolean,DateTime,func,Index,text
 from datetime import datetime
 from sqlalchemy.orm import Mapped, mapped_column,relationship
 from app.core.base import Base
@@ -16,6 +16,18 @@ class UserRole(str, PyEnum):
     ADMIN = "admin"
 class User(Base):
     __tablename__ = "users"
+    __table_args__ = (
+    Index(
+        "uq_users_email_lower",
+        text("lower(email)"),
+        unique=True,
+    ),
+    Index(
+        "uq_users_username_lower",
+        text("lower(username)"),
+        unique=True,
+    ),
+)
     id:Mapped[int] = mapped_column(Integer ,primary_key=True)
     username:Mapped[str] = mapped_column(String(50) ,unique=True ,index=True ,nullable=False)
     name: Mapped[str] = mapped_column(String(100),nullable=False)

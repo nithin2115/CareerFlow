@@ -6,6 +6,9 @@ from app.models.candidate_profile import CandidateProfile
 from app.models.applications import Application
 from app.models.resume_analysis import ResumeAnalysis
 from app.models.resume_quality import ResumeQuality
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from app.models.resume_ats_analysis import ResumeATSAnalysis
 
 class Resume(Base):
     __tablename__ = "resumes"
@@ -80,4 +83,8 @@ class Resume(Base):
     back_populates="resume",
     cascade="all, delete-orphan",
 )
-    
+    ats_evaluations: Mapped[list["ResumeATSAnalysis"]] = relationship(
+    "ResumeATSAnalysis",
+    back_populates="resume",
+    cascade="all, delete-orphan",
+)

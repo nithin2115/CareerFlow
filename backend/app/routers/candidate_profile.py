@@ -1,20 +1,49 @@
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
-from app.core.auth import get_current_user, require_role
+
+from app.core.auth import require_role
 from app.core.database import get_db
 from app.models.candidate_profile import CandidateProfile
 from app.models.user import User, UserRole
-from app.schemas.candidate_profile import (CandidateProfileCreate,CandidateProfileResponse)
+from app.schemas.candidate_profile import (
+    CandidateProfileCreate,
+    CandidateProfileUpdate,
+    CandidateProfileResponse,
+)
 
-router = APIRouter(prefix="/candidate-profile",tags=["Candidate Profile"])
+router = APIRouter(
+    prefix="/candidate-profile",
+    tags=["Candidate Profile"],
+)
 
-@router.post("", response_model=CandidateProfileResponse, status_code=201)
-def create_candidate_profile(request: CandidateProfileCreate,current_user: User = Depends(require_role(UserRole.CANDIDATE)),db: Session = Depends(get_db)):
-    existing_profile = (db.query(CandidateProfile).filter(CandidateProfile.user_id == current_user.id).first()) # retreive data from candidate profile table with user id
+
+# Create candidate profile
+@router.post(
+    "",
+    response_model=CandidateProfileResponse,
+    status_code=201,
+)
+def create_candidate_profile(
+    request: CandidateProfileCreate,
+    current_user: User = Depends(
+        require_role(UserRole.CANDIDATE)
+    ),
+    db: Session = Depends(get_db),
+):
+    existing_profile = (
+        db.query(CandidateProfile)
+        .filter(CandidateProfile.user_id == current_user.id)
+        .first()
+    )
+
     if existing_profile:
-        raise HTTPException(status_code=409,detail="Candidate profile already exists")
+        raise HTTPException(
+            status_code=409,
+            detail="Candidate profile already exists",
+        )
 
-    profile = CandidateProfile( # object created to store in database
+    profile = CandidateProfile(
         user_id=current_user.id,
         phone=request.phone,
         location=request.location,
@@ -36,30 +65,79 @@ def create_candidate_profile(request: CandidateProfileCreate,current_user: User 
     db.refresh(profile)
 
     return profile
-# get userprofile 
-@router.get("/me", response_model=CandidateProfileResponse)
-def get_my_candidate_profile(current_user: User = Depends(require_role(UserRole.CANDIDATE)),db: Session = Depends(get_db)):
-    profile = (db.query(CandidateProfile).filter(CandidateProfile.user_id == current_user.id).first())
+
+
+# Get current candidate profile
+@router.get(
+    "/me",
+    response_model=CandidateProfileResponse,
+)
+def get_my_candidate_profile(
+    current_user: User = Depends(
+        require_role(UserRole.CANDIDATE)
+    ),
+    db: Session = Depends(get_db),
+):
+    profile = (
+        db.query(CandidateProfile)
+        .filter(CandidateProfile.user_id == current_user.id)
+        .first()
+    )
 
     if profile is None:
-        raise HTTPException(status_code=404,detail="Candidate profile not found")
+        raise HTTPException(
+            status_code=404,
+            detail="Candidate profile not found",
+        )
 
     return profile
-#Update profile
-@router.patch("/me", response_model=CandidateProfileResponse)
-def update_my_candidate_profile(request:CandidateProfileCreate,current_user: User = Depends(require_role(UserRole.CANDIDATE)),db: Session = Depends(get_db)):
-    profile = (db.query(CandidateProfile).filter(CandidateProfile.user_id == current_user.id).first())
+
+
+# Update candidate profile
+@router.patch(
+    "/me",
+    response_model=CandidateProfileResponse,
+)
+def update_my_candidate_profile(
+    request: CandidateProfileUpdate,
+    current_user: User = Depends(
+        require_role(UserRole.CANDIDATE)
+    ),
+    db: Session = Depends(get_db),
+):
+    profile = (
+        db.query(CandidateProfile)
+        .filter(CandidateProfile.user_id == current_user.id)
+        .first()
+    )
 
     if profile is None:
-        raise HTTPException(status_code=404,detail="Candidate profile not found")
-    update_data=request.model_dump(exclude_unset=True)
-    for key,value in update_data.items():
-        if value is not None:
-            setattr(profile,key,value) # setattr dynamically update the fields which need to be updated 
+        raise HTTPException(
+            status_code=404,
+            detail="Candidate profile not found",
+        )
+
+    update_data = request.model_dump(exclude_unset=True)
+
+    url_fields = {
+        "linkedin_url",
+        "github_url",
+        "portfolio_url",
+    }
+
+    for key, value in update_data.items():
+        if key in url_fields and value is not None:
+            value = str(value)
+
+        setattr(profile, key, value)
+
     db.commit()
-    db.refresh(profile) # update 
+    db.refresh(profile)
+
     return profile
-#delete profile
+
+
+# Delete candidate profile
 @router.delete("/me", status_code=204)
 def delete_my_candidate_profile(
     current_user: User = Depends(
@@ -78,5 +156,8 @@ def delete_my_candidate_profile(
             status_code=404,
             detail="Candidate profile not found",
         )
+
     db.delete(profile)
     db.commit()
+
+    return None

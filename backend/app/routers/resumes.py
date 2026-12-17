@@ -33,7 +33,25 @@ from app.models.jobs import Job
 from app.models.recruiter_company import CompanyMembershipRole
 from app.schemas.resume import ResumeResponse
 from app.schemas.ai_resume import ResumeAnalysis
-from app.services.ai.resume_extractor import extract_resume_text
+from app.services.ai.resume_extractor import (
+    extract_resume_text,
+    extract_resume_document,
+)
+from app.services.ai.resume_ats_ai import (
+    generate_resume_ats_feedback,
+)
+
+from app.services.ai.resume_ats_evaluator import (
+    evaluate_resume_ats,
+)
+
+from app.services.ai.resume_ats_service_DB import (
+    save_ats_evaluation,
+    get_ats_evaluation,
+    update_ats_ai_feedback,
+)
+
+from app.schemas.resume_ats import ResumeATSAnalysisResponse
 from app.services.ai.resume_analyzer import analyze_resume
 from sqlalchemy.exc import SQLAlchemyError
 from app.core.config import GROQ_MODEL
@@ -783,6 +801,247 @@ async def check_resume_quality(
         raise HTTPException(
             status_code=422,
             detail="Unable to evaluate the resume data.",
+        ) from exc
+
+@router.post(
+    "/{resume_id}/ats-check",
+    response_model=ResumeATSAnalysisResponse,
+)
+async def check_resume_ats(
+    resume_id: int,
+    request: Request,
+    current_user: User = Depends(
+        require_role(UserRole.CANDIDATE)
+    ),
+    db: Session = Depends(get_db),
+):
+    """
+    Evaluate ATS readiness using deterministic Python rules,
+    persist the result, and generate optional Groq feedback.
+    """
+
+    try:
+        # 1. Retrieve authenticated candidate profile.
+        candidate_profile = db.scalar(
+            select(CandidateProfile).where(
+                CandidateProfile.user_id == current_user.id
+            )
+        )
+
+        if candidate_profile is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Candidate profile not found.",
+            )
+
+        # 2. Verify resume ownership.
+        resume = db.scalar(
+            select(Resume).where(
+                Resume.id == resume_id,
+                Resume.candidate_profile_id == candidate_profile.id,
+            )
+        )
+
+        if resume is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Resume not found.",
+            )
+
+        # 3. Retrieve latest saved resume analysis.
+        latest_analysis = db.scalar(
+            select(ResumeAnalysisRecord)
+            .where(
+                ResumeAnalysisRecord.resume_id == resume_id
+            )
+            .order_by(
+                ResumeAnalysisRecord.analysis_version.desc(),
+                ResumeAnalysisRecord.id.desc(),
+            )
+            .limit(1)
+        )
+
+        if latest_analysis is None:
+            raise HTTPException(
+                status_code=409,
+                detail="Analyze the resume before running ATS evaluation.",
+            )
+
+        # 4. Verify original PDF exists.
+        file_path = Path(resume.file_path)
+
+        if not file_path.is_file():
+            raise HTTPException(
+                status_code=404,
+                detail="Stored resume file not found.",
+            )
+
+        # 5. Extract PDF text and parsing diagnostics.
+        try:
+            extraction_data = extract_resume_document(
+                str(file_path)
+            )
+
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=str(exc),
+            ) from exc
+
+        except OSError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail="Unable to read the stored resume.",
+            ) from exc
+
+        resume_text = extraction_data["text"]
+        analysis_data = latest_analysis.analysis_data
+
+        # 6. Determine fresher status.
+        # Experience in either the saved resume analysis or
+        # candidate profile means the candidate is experienced.
+        resume_experience = analysis_data.get(
+            "work_experience",
+            [],
+        ) or []
+
+        profile_experience = candidate_profile.experience or []
+
+        is_fresher = not (
+            resume_experience or profile_experience
+        )
+
+        # 7. Run deterministic ATS evaluation.
+        evaluation = evaluate_resume_ats(
+            resume_id=resume.id,
+            analysis_id=latest_analysis.id,
+            resume_text=resume_text,
+            extraction_data=extraction_data,
+            analysis_data=analysis_data,
+            is_fresher=is_fresher,
+        )
+
+        # 8. Save deterministic ATS result first.
+        save_ats_evaluation(
+            db=db,
+            evaluation=evaluation,
+        )
+
+        db.commit()
+
+        # 9. Retrieve reusable Groq client.
+        groq_client = getattr(
+            request.app.state,
+            "groq_client",
+            None,
+        )
+
+        # 10. Return deterministic result if Groq is unavailable.
+        if groq_client is None:
+            update_ats_ai_feedback(
+                db=db,
+                analysis_id=latest_analysis.id,
+                feedback=None,
+                status="failed",
+            )
+
+            db.commit()
+
+            saved_evaluation = get_ats_evaluation(
+                db=db,
+                analysis_id=latest_analysis.id,
+            )
+
+            if saved_evaluation is None:
+                raise RuntimeError(
+                    "Unable to retrieve saved ATS evaluation."
+                )
+
+            return ResumeATSAnalysisResponse.model_validate(
+                saved_evaluation,
+                from_attributes=True,
+            )
+
+        # 11. Generate contextual ATS feedback.
+        try:
+            feedback = await generate_resume_ats_feedback(
+                client=groq_client,
+                analysis_data=analysis_data,
+                evaluation_data=evaluation.model_dump(
+                    mode="json"
+                ),
+            )
+
+            feedback_data = feedback.model_dump(
+                mode="json"
+            )
+
+            # 12. Persist successful AI feedback.
+            update_ats_ai_feedback(
+                db=db,
+                analysis_id=latest_analysis.id,
+                feedback=feedback_data,
+                status="completed",
+            )
+
+            db.commit()
+
+            return evaluation.model_copy(
+                update={
+                    "ai_feedback": feedback_data,
+                    "ai_feedback_status": "completed",
+                }
+            )
+
+        except SQLAlchemyError:
+            db.rollback()
+            raise
+
+        except RuntimeError:
+            db.rollback()
+
+            # Preserve previous successful feedback on retry failure.
+            update_ats_ai_feedback(
+                db=db,
+                analysis_id=latest_analysis.id,
+                feedback=None,
+                status="failed",
+            )
+
+            db.commit()
+
+            saved_evaluation = get_ats_evaluation(
+                db=db,
+                analysis_id=latest_analysis.id,
+            )
+
+            if saved_evaluation is None:
+                raise RuntimeError(
+                    "Unable to retrieve saved ATS evaluation."
+                )
+
+            return ResumeATSAnalysisResponse.model_validate(
+                saved_evaluation,
+                from_attributes=True,
+            )
+
+    except HTTPException:
+        raise
+
+    except SQLAlchemyError as exc:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to save ATS evaluation.",
+        ) from exc
+
+    except (ValueError, TypeError) as exc:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=422,
+            detail="Unable to evaluate resume ATS readiness.",
         ) from exc
 
 # Delete the resume 

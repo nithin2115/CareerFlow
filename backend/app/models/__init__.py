@@ -13,5 +13,8 @@ from app.models.jobs import Job,EmploymentType,WorkArrangement,JobStatus
 from app.models.interviews import Interview
 from app.models.notification import Notification,NotificationType
 from app.models.resume_quality import ResumeQuality
+from app.models.resume_analysis import ResumeAnalysis
+from app.models.resume_ats_analysis import ResumeATSAnalysis
 
-__all__ = ["User", "CandidateProfile", "Resume","Experience","Education","Skill","Certification","Project","CareerInterest","Company", "RecruiterCompany", "Job","MembershipStatus","CompanyMembershipRole","EmploymentType","WorkArrangement","JobStatus","Interview","Notification","NotificationType","ResumeQuality"]
+__all__ = ["User", "CandidateProfile", "Resume","Experience","Education","Skill","Certification","Project","CareerInterest","Company", "RecruiterCompany", "Job","MembershipStatus","CompanyMembershipRole","EmploymentType","WorkArrangement","JobStatus","Interview","Notification","NotificationType","ResumeQuality", "ResumeAnalysis",
+"ResumeATSAnalysis"]
