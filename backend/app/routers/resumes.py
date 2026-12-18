@@ -8,6 +8,29 @@ from fastapi import (
     UploadFile,
     HTTPException,
 )
+from app.models.resume_ats_analysis import ResumeATSAnalysis
+from app.models.resume_quality import ResumeQuality
+from app.models.resume_comparison import ResumeComparison
+
+from app.schemas.resume_comparison import (
+    ResumeComparisonResponse,
+    ResumeComparisonHistoryItem,
+)
+
+from app.services.ai.resume_comparison_service import (
+    compare_resume_analyses,
+)
+
+from app.services.ai.resume_comparison_ai import (
+    generate_resume_comparison_summary,
+)
+
+from app.services.ai.resume_comparison_service_DB import (
+    save_resume_comparison,
+    update_resume_comparison_ai_summary,
+    get_resume_comparison_by_id,
+    get_resume_comparison_history,
+)
 from fastapi import Request
 from app.services.ai.resume_quality_ai import (
     generate_resume_quality_feedback,
@@ -50,7 +73,10 @@ from app.services.ai.resume_ats_service_DB import (
     get_ats_evaluation,
     update_ats_ai_feedback,
 )
-
+from app.models.jobs import JobStatus
+from app.schemas.resume_tailoring import (ResumeTailoringResponse,ResumeTailoringHistoryItem)
+from app.services.ai.resume_tailoring_ai import (generate_resume_tailoring_suggestions)
+from app.services.ai.resume_tailoring_service_DB import (save_resume_tailoring,get_resume_tailoring_history)
 from app.schemas.resume_ats import ResumeATSAnalysisResponse
 from app.services.ai.resume_analyzer import analyze_resume
 from sqlalchemy.exc import SQLAlchemyError
@@ -1042,6 +1068,776 @@ async def check_resume_ats(
         raise HTTPException(
             status_code=422,
             detail="Unable to evaluate resume ATS readiness.",
+        ) from exc
+
+# job matching 
+@router.post("/{resume_id}/tailor/{job_id}",response_model=ResumeTailoringResponse,status_code=201)
+async def tailor_resume_for_job(
+    resume_id: int,
+    job_id: int,
+    request: Request,
+    current_user: User = Depends(
+        require_role(UserRole.CANDIDATE)
+    ),
+    db: Session = Depends(get_db),
+):
+    """
+    Generate and persist job-specific resume-tailoring suggestions.
+    """
+
+    try:
+        # 1. Verify candidate profile.
+        candidate_profile = db.scalar(
+            select(CandidateProfile).where(
+                CandidateProfile.user_id == current_user.id
+            )
+        )
+
+        if candidate_profile is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Candidate profile not found.",
+            )
+
+        # 2. Verify resume ownership.
+        resume = db.scalar(
+            select(Resume).where(
+                Resume.id == resume_id,
+                Resume.candidate_profile_id == candidate_profile.id,
+            )
+        )
+
+        if resume is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Resume not found.",
+            )
+
+        # 3. Verify that the selected job is published.
+        job = db.scalar(
+            select(Job).where(
+                Job.id == job_id,
+                Job.status == JobStatus.PUBLISHED,
+            )
+        )
+
+        if job is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Published job not found.",
+            )
+
+        # 4. Retrieve the latest saved resume analysis.
+        latest_analysis = db.scalar(
+            select(ResumeAnalysisRecord)
+            .where(
+                ResumeAnalysisRecord.resume_id == resume_id
+            )
+            .order_by(
+                ResumeAnalysisRecord.analysis_version.desc(),
+                ResumeAnalysisRecord.id.desc(),
+            )
+            .limit(1)
+        )
+
+        if latest_analysis is None:
+            raise HTTPException(
+                status_code=409,
+                detail="Analyze the resume before tailoring it.",
+            )
+
+        # 5. Retrieve the reusable Groq client.
+        groq_client = getattr(
+            request.app.state,
+            "groq_client",
+            None,
+        )
+
+        if groq_client is None:
+            raise HTTPException(
+                status_code=503,
+                detail="AI service is currently unavailable.",
+            )
+
+        # 6. Prepare job information.
+        job_data = {
+            "title": job.title,
+            "description": job.description,
+            "responsibilities": job.responsibilities,
+            "required_skills": job.required_skills,
+            "experience_min_years": job.experience_min_years,
+            "experience_max_years": job.experience_max_years,
+        }
+
+        # 7. Generate tailoring suggestions.
+        tailoring_result = await generate_resume_tailoring_suggestions(
+            client=groq_client,
+            analysis_data=latest_analysis.analysis_data,
+            job_data=job_data,
+        )
+
+        # 8. Save the generated result.
+        tailoring_record = save_resume_tailoring(
+            db=db,
+            resume_id=resume.id,
+            job_id=job.id,
+            analysis_id=latest_analysis.id,
+            tailoring_result=tailoring_result,
+            model_name=GROQ_MODEL,
+        )
+
+        # 9. Commit the transaction.
+        db.commit()
+        db.refresh(tailoring_record)
+
+        return tailoring_record
+
+    except HTTPException:
+        raise
+
+    except SQLAlchemyError as exc:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to save resume-tailoring results.",
+        ) from exc
+
+    except (RuntimeError, ValueError) as exc:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=502,
+            detail="Resume-tailoring AI generation failed.",
+        ) from exc
+
+
+# job history 
+
+@router.get("/{resume_id}/tailoring-history",response_model=list[ResumeTailoringHistoryItem])
+def get_resume_tailoring_history_endpoint(
+    resume_id: int,
+    page: int = 1,
+    page_size: int = 10,
+    current_user: User = Depends(
+        require_role(UserRole.CANDIDATE)
+    ),
+    db: Session = Depends(get_db),
+):
+    """
+    Retrieve previous job-specific tailoring results
+    belonging to the authenticated candidate.
+    """
+
+    # 1. Validate pagination.
+    if page < 1:
+        raise HTTPException(
+            status_code=422,
+            detail="Page must be greater than or equal to 1.",
+        )
+
+    if page_size < 1 or page_size > 100:
+        raise HTTPException(
+            status_code=422,
+            detail="Page size must be between 1 and 100.",
+        )
+
+    try:
+        # 2. Find candidate profile.
+        candidate_profile = db.scalar(
+            select(CandidateProfile).where(
+                CandidateProfile.user_id == current_user.id
+            )
+        )
+
+        if candidate_profile is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Candidate profile not found.",
+            )
+
+        # 3. Verify resume ownership.
+        resume = db.scalar(
+            select(Resume.id).where(
+                Resume.id == resume_id,
+                Resume.candidate_profile_id == candidate_profile.id,
+            )
+        )
+
+        if resume is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Resume not found.",
+            )
+
+        # 4. Retrieve tailoring history.
+        records = get_resume_tailoring_history(
+            db=db,
+            resume_id=resume_id,
+            page=page,
+            page_size=page_size,
+        )
+
+        # 5. Return history metadata.
+        return [
+            ResumeTailoringHistoryItem.model_validate(
+                record,
+                from_attributes=True,
+            )
+            for record in records
+        ]
+
+    except HTTPException:
+        raise
+
+    except SQLAlchemyError as exc:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to retrieve resume-tailoring history.",
+        ) from exc
+
+
+
+@router.post(
+    "/compare/{old_resume_id}/{new_resume_id}",
+    response_model=ResumeComparisonResponse,
+    status_code=201,
+)
+async def compare_uploaded_resumes(
+    old_resume_id: int,
+    new_resume_id: int,
+    request: Request,
+    current_user: User = Depends(
+        require_role(UserRole.CANDIDATE)
+    ),
+    db: Session = Depends(get_db),
+):
+    """
+    Compare two uploaded resumes belonging to the authenticated
+    candidate, including deterministic differences and optional
+    Groq-generated improvement feedback.
+    """
+
+    try:
+        # 1. Retrieve candidate profile.
+        candidate_profile = db.scalar(
+            select(CandidateProfile).where(
+                CandidateProfile.user_id == current_user.id
+            )
+        )
+
+        if candidate_profile is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Candidate profile not found.",
+            )
+
+        # 2. Validate resume IDs.
+        if old_resume_id == new_resume_id:
+            raise HTTPException(
+                status_code=422,
+                detail="Select two different resumes to compare.",
+            )
+
+        # 3. Retrieve both resumes with ownership validation.
+        resumes = db.scalars(
+            select(Resume).where(
+                Resume.id.in_([old_resume_id, new_resume_id]),
+                Resume.candidate_profile_id == candidate_profile.id,
+            )
+        ).all()
+
+        resume_map = {resume.id: resume for resume in resumes}
+
+        old_resume = resume_map.get(old_resume_id)
+        new_resume = resume_map.get(new_resume_id)
+
+        if old_resume is None or new_resume is None:
+            raise HTTPException(
+                status_code=404,
+                detail="One or both resumes were not found.",
+            )
+
+        # 4. Retrieve the latest analysis for each resume.
+        old_analysis = db.scalar(
+            select(ResumeAnalysisRecord)
+            .where(
+                ResumeAnalysisRecord.resume_id == old_resume_id
+            )
+            .order_by(
+                ResumeAnalysisRecord.analysis_version.desc(),
+                ResumeAnalysisRecord.id.desc(),
+            )
+            .limit(1)
+        )
+
+        new_analysis = db.scalar(
+            select(ResumeAnalysisRecord)
+            .where(
+                ResumeAnalysisRecord.resume_id == new_resume_id
+            )
+            .order_by(
+                ResumeAnalysisRecord.analysis_version.desc(),
+                ResumeAnalysisRecord.id.desc(),
+            )
+            .limit(1)
+        )
+
+        if old_analysis is None or new_analysis is None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Analyze both resumes before comparing them."
+                ),
+            )
+
+        # 5. Retrieve evaluations belonging to these exact analyses.
+        old_ats = db.scalar(
+            select(ResumeATSAnalysis).where(
+                ResumeATSAnalysis.analysis_id == old_analysis.id
+            )
+        )
+
+        new_ats = db.scalar(
+            select(ResumeATSAnalysis).where(
+                ResumeATSAnalysis.analysis_id == new_analysis.id
+            )
+        )
+
+        old_quality = db.scalar(
+            select(ResumeQuality).where(
+                ResumeQuality.analysis_id == old_analysis.id
+            )
+        )
+
+        new_quality = db.scalar(
+            select(ResumeQuality).where(
+                ResumeQuality.analysis_id == new_analysis.id
+            )
+        )
+
+        # 6. Calculate deterministic comparison.
+        comparison_result = compare_resume_analyses(
+            old_analysis=old_analysis,
+            new_analysis=new_analysis,
+            old_ats_evaluation=old_ats,
+            new_ats_evaluation=new_ats,
+            old_quality_evaluation=old_quality,
+            new_quality_evaluation=new_quality,
+            comparison_type="different_resumes",
+        )
+
+        # 7. Generate optional AI summary.
+        groq_client = getattr(
+            request.app.state,
+            "groq_client",
+            None,
+        )
+
+        ai_summary = None
+        ai_status = "failed"
+        model_name = None
+
+        if groq_client is not None:
+            try:
+                ai_summary = (
+                    await generate_resume_comparison_summary(
+                        client=groq_client,
+                        comparison_result=comparison_result,
+                    )
+                )
+
+                ai_status = "completed"
+                model_name = GROQ_MODEL
+
+            except (RuntimeError, ValueError):
+                # Keep the deterministic comparison if AI fails.
+                ai_status = "failed"
+
+        # 8. Persist comparison.
+        comparison_record = save_resume_comparison(
+            db=db,
+            comparison_result=comparison_result,
+            ai_summary=ai_summary,
+            ai_summary_status=ai_status,
+            model_name=model_name,
+        )
+
+        # 9. Commit the saved comparison.
+        db.commit()
+        db.refresh(comparison_record)
+
+        return ResumeComparisonResponse.model_validate(
+            comparison_record,
+            from_attributes=True,
+        )
+
+    except HTTPException:
+        raise
+
+    except SQLAlchemyError as exc:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to save resume comparison.",
+        ) from exc
+
+    except (ValueError, TypeError) as exc:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=422,
+            detail="Unable to compare the supplied resume data.",
+        ) from exc
+
+
+@router.post(
+    "/compare-analyses/{old_analysis_id}/{new_analysis_id}",
+    response_model=ResumeComparisonResponse,
+    status_code=201,
+)
+async def compare_historical_resume_analyses(
+    old_analysis_id: int,
+    new_analysis_id: int,
+    request: Request,
+    current_user: User = Depends(
+        require_role(UserRole.CANDIDATE)
+    ),
+    db: Session = Depends(get_db),
+):
+    """
+    Compare two historical analysis versions of the same resume.
+    """
+
+    try:
+        # 1. Validate candidate profile.
+        candidate_profile = db.scalar(
+            select(CandidateProfile).where(
+                CandidateProfile.user_id == current_user.id
+            )
+        )
+
+        if candidate_profile is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Candidate profile not found.",
+            )
+
+        # 2. Validate analysis IDs.
+        if old_analysis_id == new_analysis_id:
+            raise HTTPException(
+                status_code=422,
+                detail="Select two different analysis versions.",
+            )
+
+        # 3. Retrieve both analysis records.
+        analyses = db.scalars(
+            select(ResumeAnalysisRecord).where(
+                ResumeAnalysisRecord.id.in_(
+                    [old_analysis_id, new_analysis_id]
+                )
+            )
+        ).all()
+
+        analysis_map = {
+            analysis.id: analysis
+            for analysis in analyses
+        }
+
+        old_analysis = analysis_map.get(old_analysis_id)
+        new_analysis = analysis_map.get(new_analysis_id)
+
+        if old_analysis is None or new_analysis is None:
+            raise HTTPException(
+                status_code=404,
+                detail="One or both analysis records were not found.",
+            )
+
+        # 4. Ensure both analyses belong to the same resume.
+        if old_analysis.resume_id != new_analysis.resume_id:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "Historical analyses must belong to the same resume."
+                ),
+            )
+
+        # 5. Validate resume ownership.
+        resume = db.scalar(
+            select(Resume).where(
+                Resume.id == old_analysis.resume_id,
+                Resume.candidate_profile_id == candidate_profile.id,
+            )
+        )
+
+        if resume is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Resume not found.",
+            )
+
+        # 6. Retrieve evaluations for the exact analysis versions.
+        old_ats = db.scalar(
+            select(ResumeATSAnalysis).where(
+                ResumeATSAnalysis.analysis_id == old_analysis.id
+            )
+        )
+
+        new_ats = db.scalar(
+            select(ResumeATSAnalysis).where(
+                ResumeATSAnalysis.analysis_id == new_analysis.id
+            )
+        )
+
+        old_quality = db.scalar(
+            select(ResumeQuality).where(
+                ResumeQuality.analysis_id == old_analysis.id
+            )
+        )
+
+        new_quality = db.scalar(
+            select(ResumeQuality).where(
+                ResumeQuality.analysis_id == new_analysis.id
+            )
+        )
+
+        # 7. Calculate deterministic comparison.
+        comparison_result = compare_resume_analyses(
+            old_analysis=old_analysis,
+            new_analysis=new_analysis,
+            old_ats_evaluation=old_ats,
+            new_ats_evaluation=new_ats,
+            old_quality_evaluation=old_quality,
+            new_quality_evaluation=new_quality,
+            comparison_type="historical_analyses",
+        )
+
+        # 8. Generate optional AI summary.
+        groq_client = getattr(
+            request.app.state,
+            "groq_client",
+            None,
+        )
+
+        ai_summary = None
+        ai_status = "failed"
+        model_name = None
+
+        if groq_client is not None:
+            try:
+                ai_summary = (
+                    await generate_resume_comparison_summary(
+                        client=groq_client,
+                        comparison_result=comparison_result,
+                    )
+                )
+
+                ai_status = "completed"
+                model_name = GROQ_MODEL
+
+            except (RuntimeError, ValueError):
+                # Preserve deterministic comparison if AI fails.
+                ai_status = "failed"
+
+        # 9. Save comparison.
+        comparison_record = save_resume_comparison(
+            db=db,
+            comparison_result=comparison_result,
+            ai_summary=ai_summary,
+            ai_summary_status=ai_status,
+            model_name=model_name,
+        )
+
+        db.commit()
+        db.refresh(comparison_record)
+
+        return ResumeComparisonResponse.model_validate(
+            comparison_record,
+            from_attributes=True,
+        )
+
+    except HTTPException:
+        raise
+
+    except SQLAlchemyError as exc:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to save historical comparison.",
+        ) from exc
+
+    except (ValueError, TypeError) as exc:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=422,
+            detail="Unable to compare the supplied analysis data.",
+        ) from exc
+
+@router.get(
+    "/{resume_id}/comparison-history",
+    response_model=list[ResumeComparisonHistoryItem],
+)
+def get_resume_comparison_history_endpoint(
+    resume_id: int,
+    page: int = 1,
+    page_size: int = 10,
+    current_user: User = Depends(
+        require_role(UserRole.CANDIDATE)
+    ),
+    db: Session = Depends(get_db),
+):
+    """
+    Retrieve paginated comparison history for a candidate's resume.
+    """
+
+    try:
+        # 1. Validate pagination.
+        if page < 1 or page_size < 1 or page_size > 100:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "Page must be at least 1 and page_size "
+                    "must be between 1 and 100."
+                ),
+            )
+
+        # 2. Retrieve candidate profile.
+        candidate_profile = db.scalar(
+            select(CandidateProfile).where(
+                CandidateProfile.user_id == current_user.id
+            )
+        )
+
+        if candidate_profile is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Candidate profile not found.",
+            )
+
+        # 3. Validate resume ownership.
+        resume = db.scalar(
+            select(Resume).where(
+                Resume.id == resume_id,
+                Resume.candidate_profile_id == candidate_profile.id,
+            )
+        )
+
+        if resume is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Resume not found.",
+            )
+
+        # 4. Retrieve comparison history.
+        comparisons = get_resume_comparison_history(
+            db=db,
+            resume_id=resume_id,
+            page=page,
+            page_size=page_size,
+        )
+
+        return [
+            ResumeComparisonHistoryItem.model_validate(
+                comparison,
+                from_attributes=True,
+            )
+            for comparison in comparisons
+        ]
+
+    except HTTPException:
+        raise
+
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to retrieve comparison history.",
+        ) from exc
+
+
+@router.get(
+    "/{resume_id}/comparisons/{comparison_id}",
+    response_model=ResumeComparisonResponse,
+)
+def get_resume_comparison_detail(
+    resume_id: int,
+    comparison_id: int,
+    current_user: User = Depends(
+        require_role(UserRole.CANDIDATE)
+    ),
+    db: Session = Depends(get_db),
+):
+    """
+    Retrieve complete details of a saved resume comparison.
+    """
+
+    try:
+        # 1. Retrieve candidate profile.
+        candidate_profile = db.scalar(
+            select(CandidateProfile).where(
+                CandidateProfile.user_id == current_user.id
+            )
+        )
+
+        if candidate_profile is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Candidate profile not found.",
+            )
+
+        # 2. Validate resume ownership.
+        resume = db.scalar(
+            select(Resume).where(
+                Resume.id == resume_id,
+                Resume.candidate_profile_id == candidate_profile.id,
+            )
+        )
+
+        if resume is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Resume not found.",
+            )
+
+        # 3. Retrieve comparison record.
+        comparison = get_resume_comparison_by_id(
+            db=db,
+            comparison_id=comparison_id,
+        )
+
+        if comparison is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Resume comparison not found.",
+            )
+
+        # 4. Verify this resume belongs to the comparison.
+        if resume_id not in (
+            comparison.old_resume_id,
+            comparison.new_resume_id,
+        ):
+            raise HTTPException(
+                status_code=404,
+                detail="Comparison does not belong to this resume.",
+            )
+
+        # 5. Return complete comparison.
+        return ResumeComparisonResponse.model_validate(
+            comparison,
+            from_attributes=True,
+        )
+
+    except HTTPException:
+        raise
+
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to retrieve resume comparison.",
         ) from exc
 
 # Delete the resume 
