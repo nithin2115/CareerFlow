@@ -1,5 +1,5 @@
 from datetime import date, datetime, timezone
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query,Request
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.core.auth import get_current_user
@@ -13,6 +13,20 @@ from app.models.recruiter_company import (
 )
 from app.models.user import User, UserRole
 from app.schemas.jobs import JobCreate, JobUpdate, JobResponse
+import hashlib
+import json
+import os
+
+from app.schemas.job_requirement_analysis import (
+    JobRequirementAnalysisResponse,
+    JobRequirementAnalysisHistoryItem,
+)
+from app.services.ai.job_requirement_ai import analyze_job_requirements
+from app.services.ai.job_requirement_service_DB import (
+    get_latest_job_requirement_analysis,
+    save_job_requirement_analysis,
+    get_job_requirement_analysis_history,
+)
 
 router = APIRouter(prefix="/jobs", tags=["Jobs"])
 
@@ -170,7 +184,7 @@ def update_job(
         "description",
         "employment_type",
         "work_arrangement",
-        "currency",
+       "salary_currency",
     }
 
     for field, value in changes.items():
@@ -181,8 +195,8 @@ def update_job(
             )
 
     # Validate partial updates against existing values too.
-    experience_min = changes.get("experience_min", job.experience_min_years)
-    experience_max = changes.get("experience_max", job.experience_max_years)
+    experience_min = changes.get("experience_min_years", job.experience_min_years)
+    experience_max = changes.get("experience_max_years", job.experience_max_years)
     salary_min = changes.get("salary_min", job.salary_min)
     salary_max = changes.get("salary_max", job.salary_max)
 
@@ -322,3 +336,184 @@ def close_job(
         raise
 
     return job
+
+def _get_job_source_hash(job: Job) -> str:
+    """
+    Create a stable hash from the job fields used by AI analysis.
+    """
+
+    source_data = {
+        "title": job.title,
+        "description": job.description,
+        "responsibilities": job.responsibilities,
+        "required_skills": job.required_skills,
+        "experience_min_years": job.experience_min_years,
+        "experience_max_years": job.experience_max_years,
+    }
+
+    serialized = json.dumps(
+        source_data,
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+@router.post(
+    "/{job_id}/analyze-requirements",
+    response_model=JobRequirementAnalysisResponse,
+    status_code=201,
+)
+async def create_job_requirement_analysis(
+    job_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    job = db.get(Job, job_id)
+
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    authorize_company_access(
+        db=db,
+        current_user=current_user,
+        company_id=job.company_id,
+        allowed_roles={
+            CompanyMembershipRole.COMPANY_ADMIN,
+            CompanyMembershipRole.RECRUITER,
+        },
+    )
+
+    source_hash = _get_job_source_hash(job)
+
+    latest = get_latest_job_requirement_analysis(db, job.id)
+
+    if latest is not None and latest.source_hash == source_hash:
+        return latest
+
+    groq_client = getattr(request.app.state, "groq_client", None)
+
+    if groq_client is None:
+        raise HTTPException(
+            status_code=503,
+            detail="AI service is currently unavailable",
+        )
+
+    job_data = {
+        "title": job.title,
+        "description": job.description,
+        "responsibilities": job.responsibilities,
+        "required_skills": job.required_skills,
+        "experience_min_years": job.experience_min_years,
+        "experience_max_years": job.experience_max_years,
+    }
+
+    try:
+        result = await analyze_job_requirements(
+            client=groq_client,
+            job_data=job_data,
+        )
+
+        record = save_job_requirement_analysis(
+            db=db,
+            job_id=job.id,
+            source_hash=source_hash,
+            requirement_data=result,
+            model_name=os.getenv("GROQ_MODEL"),
+        )
+
+        db.commit()
+        db.refresh(record)
+
+        return record
+
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=502,
+            detail="AI returned invalid job requirement data",
+        ) from exc
+
+    except RuntimeError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=502,
+            detail="AI requirement analysis failed",
+        ) from exc
+
+    except Exception:
+        db.rollback()
+        raise
+
+
+@router.get(
+    "/{job_id}/requirement-analysis",
+    response_model=JobRequirementAnalysisResponse,
+)
+def get_job_requirement_analysis(
+    job_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    job = db.get(Job, job_id)
+
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    authorize_company_access(
+        db=db,
+        current_user=current_user,
+        company_id=job.company_id,
+        allowed_roles={
+            CompanyMembershipRole.COMPANY_ADMIN,
+            CompanyMembershipRole.RECRUITER,
+            CompanyMembershipRole.VIEWER,
+        },
+    )
+
+    record = get_latest_job_requirement_analysis(db, job_id)
+
+    if record is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Job requirement analysis not found",
+        )
+
+    return record
+
+
+@router.get(
+    "/{job_id}/requirement-analysis/history",
+    response_model=list[JobRequirementAnalysisHistoryItem],
+)
+def get_job_requirement_analysis_history_endpoint(
+    job_id: int,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=10, ge=1, le=100),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    job = db.get(Job, job_id)
+
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    authorize_company_access(
+        db=db,
+        current_user=current_user,
+        company_id=job.company_id,
+        allowed_roles={
+            CompanyMembershipRole.COMPANY_ADMIN,
+            CompanyMembershipRole.RECRUITER,
+            CompanyMembershipRole.VIEWER,
+        },
+    )
+
+    return get_job_requirement_analysis_history(
+        db=db,
+        job_id=job_id,
+        page=page,
+        page_size=page_size,
+    )

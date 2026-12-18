@@ -17,6 +17,6 @@ from app.models.resume_analysis import ResumeAnalysis
 from app.models.resume_ats_analysis import ResumeATSAnalysis
 from app.models.resume_tailoring import ResumeTailoring
 from app.models.resume_comparison import ResumeComparison
-
+from app.models.job_requirement_analysis import JobRequirementAnalysis
 __all__ = ["User", "CandidateProfile", "Resume","Experience","Education","Skill","Certification","Project","CareerInterest","Company", "RecruiterCompany", "Job","MembershipStatus","CompanyMembershipRole","EmploymentType","WorkArrangement","JobStatus","Interview","Notification","NotificationType","ResumeQuality", "ResumeAnalysis",
-"ResumeATSAnalysis","ResumeTailoring", "ResumeComparison"]
+"ResumeATSAnalysis","ResumeTailoring", "ResumeComparison","JobRequirementAnalysis"]
