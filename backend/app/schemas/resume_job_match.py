@@ -44,6 +44,35 @@ class EducationMatch(BaseModel):
     explanation: str | None = None
 
 
+class SemanticSkillMatchItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    requirement_name: str = Field(min_length=1, max_length=150)
+    is_matched: bool
+    match_type: Literal[
+        "exact_equivalent",
+        "contextual",
+        "none",
+    ]
+    evidence_source: Literal[
+        "skills",
+        "work_experience",
+        "projects",
+        "certifications",
+        "education",
+        "none",
+    ]
+    evidence_quote: str | None = None
+    explanation: str = Field(default="", max_length=500)
+
+
+class SemanticMatchingResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["completed", "failed", "skipped"]
+    matches: list[SemanticSkillMatchItem] = Field(default_factory=list)
+
+
 class MatchScoreBreakdown(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -55,7 +84,7 @@ class MatchScoreBreakdown(BaseModel):
 
 class ResumeJobMatchResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
-
+    semantic_matching: SemanticMatchingResult | None = None
     overall_match_score: float = Field(ge=0, le=100)
 
     score_breakdown: MatchScoreBreakdown

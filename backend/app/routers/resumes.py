@@ -8,6 +8,18 @@ from fastapi import (
     UploadFile,
     HTTPException,
 )
+import logging
+
+from app.schemas.resume_job_match import (
+    ResumeJobMatchResponse,
+    SemanticMatchingResult,
+)
+
+from app.services.ai.resume_job_semantic_match import (
+    generate_semantic_resume_job_matches,
+)
+
+logger = logging.getLogger(__name__)
 from app.models.resume_ats_analysis import ResumeATSAnalysis
 from app.models.resume_quality import ResumeQuality
 from app.models.resume_comparison import ResumeComparison
@@ -1859,6 +1871,7 @@ def get_resume_comparison_detail(
 
 # job matching engine
 
+
 @router.post(
     "/{resume_id}/match/{job_id}",
     response_model=ResumeJobMatchResponse,
@@ -1867,7 +1880,7 @@ def get_resume_comparison_detail(
 async def match_resume_with_job(
     resume_id: int,
     job_id: int,
-    request:Request,
+    request: Request,
     db: Session = Depends(get_db),
     current_user: User = Depends(
         require_role(UserRole.CANDIDATE)
@@ -1876,6 +1889,10 @@ async def match_resume_with_job(
     """
     Compare a candidate's saved resume analysis with
     the latest structured requirements of a published job.
+
+    Deterministic matching calculates the score.
+    Semantic matching identifies contextual skill equivalents.
+    AI explanation provides additional insights.
     """
 
     try:
@@ -1973,17 +1990,62 @@ async def match_resume_with_job(
             ),
         )
 
-        match_result_data = match_result.model_dump(mode="json")
+        match_result_data = match_result.model_dump(
+            mode="json"
+        )
 
-        # 7. Generate optional AI explanation.
-        ai_explanation_data = None
-        ai_explanation_status = "skipped"
-
+        # 7. Retrieve the shared Groq client.
         groq_client = getattr(
             request.app.state,
             "groq_client",
             None,
         )
+
+        # 8. Generate optional semantic matching results.
+        semantic_matching_status = "skipped"
+        semantic_matches_data = []
+
+        if groq_client is not None:
+            try:
+                semantic_matches = (
+                    await generate_semantic_resume_job_matches(
+                        client=groq_client,
+                        analysis_data=resume_analysis.analysis_data,
+                        requirement_data=(
+                            job_requirement_analysis.requirement_data
+                        ),
+                    )
+                )
+
+                semantic_matches_data = [
+                    item.model_dump(mode="json")
+                    for item in semantic_matches
+                ]
+
+                semantic_matching_status = "completed"
+
+            except Exception:
+                # Semantic matching must never change or destroy
+                # the deterministic matching result.
+                logger.exception(
+                    "Semantic resume-job matching failed."
+                )
+                semantic_matching_status = "failed"
+                semantic_matches_data = []
+
+        # Validate and construct the semantic response.
+        semantic_matching = SemanticMatchingResult(
+            status=semantic_matching_status,
+            matches=semantic_matches_data,
+        )
+
+        match_result_data["semantic_matching"] = (
+            semantic_matching.model_dump(mode="json")
+        )
+
+        # 9. Generate optional AI explanation independently.
+        ai_explanation_data = None
+        ai_explanation_status = "skipped"
 
         if groq_client is not None:
             try:
@@ -1997,14 +2059,18 @@ async def match_resume_with_job(
                 ai_explanation_data = ai_explanation.model_dump(
                     mode="json"
                 )
+
                 ai_explanation_status = "completed"
 
             except Exception:
-                # Keep the deterministic matching result even
-                # if the optional AI explanation fails.
+                logger.exception(
+                    "Resume-job match AI explanation failed."
+                )
                 ai_explanation_status = "failed"
-
-        # 8. Persist the matching result.
+        # Debug: Check semantic result before database save.
+        '''logger.info("Semantic matching before DB save: %s",match_result_data.get("semantic_matching"))'''
+        
+        # 10. Persist the matching result.
         record = save_resume_job_match(
             db=db,
             resume_id=resume_id,
@@ -2017,14 +2083,23 @@ async def match_resume_with_job(
             ai_explanation=ai_explanation_data,
             ai_explanation_status=ai_explanation_status,
             model_name=(
-                os.getenv("GROQ_MODEL")
-                if ai_explanation_status == "completed"
+                GROQ_MODEL
+                if (
+                    semantic_matching_status == "completed"
+                    or ai_explanation_status == "completed"
+                )
                 else None
             ),
         )
 
         db.commit()
         db.refresh(record)
+
+        # Debug: Check semantic result after database refresh.
+        '''logger.info(
+            "Semantic matching after DB refresh: %s",
+            record.match_result.get("semantic_matching"),
+        )'''
 
         return record
 

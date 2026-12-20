@@ -1,8 +1,9 @@
-
 import json
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, patch
-
+from app.services.ai.resume_job_semantic_match import (
+    SemanticMatchItem,
+)
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
@@ -617,8 +618,126 @@ def test_resume_job_match_endpoint_success_without_groq(
     assert 0 <= data["match_result"]["overall_match_score"] <= 100
     assert data["ai_explanation_status"] == "skipped"
     assert data["ai_explanation"] is None
+    assert data["match_result"]["semantic_matching"]["status"] == "skipped"
+    assert data["match_result"]["semantic_matching"]["matches"] == []
+def test_resume_job_match_endpoint_semantic_success(
+    client,
+    db_session,
+    match_dependencies,
+    analysis_data,
+    requirement_data,
+    valid_ai_explanation,
+):
+    resume, analysis, requirement_record = match_dependencies
+    client.app.state.groq_client = object()
 
+    semantic_match = SemanticMatchItem(
+        requirement_name="Machine Learning",
+        is_matched=True,
+        match_type="exact_equivalent",
+        evidence_source="skills",
+        evidence_quote="Python",
+        explanation="Evidence returned by the semantic service.",
+    )
 
+    explanation = ResumeJobMatchAIExplanation.model_validate(
+        valid_ai_explanation
+    )
+
+    with patch(
+        "app.routers.resumes.generate_semantic_resume_job_matches",
+        new_callable=AsyncMock,
+        return_value=[semantic_match],
+    ) as mock_semantic, patch(
+        "app.routers.resumes.generate_resume_job_match_explanation",
+        new_callable=AsyncMock,
+        return_value=explanation,
+    ):
+        response = client.post(
+            f"/resumes/{resume.id}/match/{requirement_record.job_id}"
+        )
+
+    assert response.status_code == 201
+
+    data = response.json()
+    semantic = data["match_result"]["semantic_matching"]
+
+    assert semantic["status"] == "completed"
+    assert len(semantic["matches"]) == 1
+    assert semantic["matches"][0]["requirement_name"] == "Machine Learning"
+    assert semantic["matches"][0]["is_matched"] is True
+
+    mock_semantic.assert_awaited_once()
+
+    # Verify the semantic result was persisted in PostgreSQL JSONB.
+    saved_record = db_session.scalar(
+        select(ResumeJobMatch).where(
+            ResumeJobMatch.id == data["id"]
+        )
+    )
+
+    assert saved_record is not None
+    assert (
+        saved_record.match_result["semantic_matching"]["status"]
+        == "completed"
+    )
+    assert len(
+        saved_record.match_result["semantic_matching"]["matches"]
+    ) == 1
+
+    # Semantic matching must not change the deterministic score.
+    expected_result = calculate_resume_job_match(
+        analysis_data=analysis_data,
+        requirement_data=requirement_data,
+    )
+
+    assert (
+        data["match_result"]["overall_match_score"]
+        == expected_result.overall_match_score
+    )
+def test_resume_job_match_endpoint_semantic_failure_keeps_score(
+    client,
+    match_dependencies,
+    analysis_data,
+    requirement_data,
+    valid_ai_explanation,
+):
+    resume, _, requirement_record = match_dependencies
+    client.app.state.groq_client = object()
+
+    explanation = ResumeJobMatchAIExplanation.model_validate(
+        valid_ai_explanation
+    )
+
+    with patch(
+        "app.routers.resumes.generate_semantic_resume_job_matches",
+        new_callable=AsyncMock,
+        side_effect=RuntimeError("Groq unavailable"),
+    ), patch(
+        "app.routers.resumes.generate_resume_job_match_explanation",
+        new_callable=AsyncMock,
+        return_value=explanation,
+    ):
+        response = client.post(
+            f"/resumes/{resume.id}/match/{requirement_record.job_id}"
+        )
+
+    assert response.status_code == 201
+
+    data = response.json()
+
+    assert data["match_result"]["semantic_matching"]["status"] == "failed"
+    assert data["match_result"]["semantic_matching"]["matches"] == []
+
+    expected_result = calculate_resume_job_match(
+        analysis_data=analysis_data,
+        requirement_data=requirement_data,
+    )
+
+    assert (
+        data["match_result"]["overall_match_score"]
+        == expected_result.overall_match_score
+    )
 def test_resume_job_match_endpoint_ai_success(
     client,
     match_dependencies,
