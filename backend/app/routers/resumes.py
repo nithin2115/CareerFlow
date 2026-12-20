@@ -31,6 +31,23 @@ from app.services.ai.resume_comparison_service_DB import (
     get_resume_comparison_by_id,
     get_resume_comparison_history,
 )
+import os
+
+from sqlalchemy import select
+
+from app.models.job_requirement_analysis import JobRequirementAnalysis
+from app.models.resume_job_match import ResumeJobMatch
+from app.schemas.resume_job_match import ResumeJobMatchResponse
+
+from app.services.ai.resume_job_match_engine import (
+    calculate_resume_job_match,
+)
+from app.services.ai.resume_job_match_ai import (
+    generate_resume_job_match_explanation,
+)
+from app.services.ai.resume_job_match_service_DB import (
+    save_resume_job_match,
+)
 from fastapi import Request
 from app.services.ai.resume_quality_ai import (
     generate_resume_quality_feedback,
@@ -1839,6 +1856,185 @@ def get_resume_comparison_detail(
             status_code=500,
             detail="Unable to retrieve resume comparison.",
         ) from exc
+
+# job matching engine
+
+@router.post(
+    "/{resume_id}/match/{job_id}",
+    response_model=ResumeJobMatchResponse,
+    status_code=201,
+)
+async def match_resume_with_job(
+    resume_id: int,
+    job_id: int,
+    request:Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(
+        require_role(UserRole.CANDIDATE)
+    ),
+):
+    """
+    Compare a candidate's saved resume analysis with
+    the latest structured requirements of a published job.
+    """
+
+    try:
+        # 1. Retrieve candidate profile.
+        candidate_profile = db.scalar(
+            select(CandidateProfile).where(
+                CandidateProfile.user_id == current_user.id
+            )
+        )
+
+        if candidate_profile is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Candidate profile not found.",
+            )
+
+        # 2. Verify resume ownership.
+        resume = db.scalar(
+            select(Resume).where(
+                Resume.id == resume_id,
+                Resume.candidate_profile_id == candidate_profile.id,
+            )
+        )
+
+        if resume is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Resume not found.",
+            )
+
+        # 3. Verify that the job is published.
+        job = db.scalar(
+            select(Job).where(
+                Job.id == job_id,
+                Job.status == JobStatus.PUBLISHED,
+            )
+        )
+
+        if job is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Published job not found.",
+            )
+
+        # 4. Retrieve the latest resume analysis.
+        resume_analysis = db.scalar(
+            select(ResumeAnalysisRecord)
+            .where(
+                ResumeAnalysisRecord.resume_id == resume_id
+            )
+            .order_by(
+                ResumeAnalysisRecord.analysis_version.desc(),
+                ResumeAnalysisRecord.id.desc(),
+            )
+            .limit(1)
+        )
+
+        if resume_analysis is None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Resume analysis is not available. "
+                    "Analyze your resume before matching it with a job."
+                ),
+            )
+
+        # 5. Retrieve the latest job requirement analysis.
+        job_requirement_analysis = db.scalar(
+            select(JobRequirementAnalysis)
+            .where(
+                JobRequirementAnalysis.job_id == job_id
+            )
+            .order_by(
+                JobRequirementAnalysis.analysis_version.desc(),
+                JobRequirementAnalysis.id.desc(),
+            )
+            .limit(1)
+        )
+
+        if job_requirement_analysis is None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Job requirements have not been analyzed yet. "
+                    "Please try again after the recruiter completes "
+                    "job requirement analysis."
+                ),
+            )
+
+        # 6. Calculate deterministic matching result.
+        match_result = calculate_resume_job_match(
+            analysis_data=resume_analysis.analysis_data,
+            requirement_data=(
+                job_requirement_analysis.requirement_data
+            ),
+        )
+
+        match_result_data = match_result.model_dump(mode="json")
+
+        # 7. Generate optional AI explanation.
+        ai_explanation_data = None
+        ai_explanation_status = "skipped"
+
+        groq_client = getattr(
+            request.app.state,
+            "groq_client",
+            None,
+        )
+
+        if groq_client is not None:
+            try:
+                ai_explanation = (
+                    await generate_resume_job_match_explanation(
+                        client=groq_client,
+                        match_result=match_result_data,
+                    )
+                )
+
+                ai_explanation_data = ai_explanation.model_dump(
+                    mode="json"
+                )
+                ai_explanation_status = "completed"
+
+            except Exception:
+                # Keep the deterministic matching result even
+                # if the optional AI explanation fails.
+                ai_explanation_status = "failed"
+
+        # 8. Persist the matching result.
+        record = save_resume_job_match(
+            db=db,
+            resume_id=resume_id,
+            job_id=job_id,
+            analysis_id=resume_analysis.id,
+            job_requirement_analysis_id=(
+                job_requirement_analysis.id
+            ),
+            match_result=match_result_data,
+            ai_explanation=ai_explanation_data,
+            ai_explanation_status=ai_explanation_status,
+            model_name=(
+                os.getenv("GROQ_MODEL")
+                if ai_explanation_status == "completed"
+                else None
+            ),
+        )
+
+        db.commit()
+        db.refresh(record)
+
+        return record
+
+    except HTTPException:
+        db.rollback()
+        raise
+
+    except Exception:
+        db.rollback()
+        raise
 
 # Delete the resume 
 @router.delete("/{resume_id}", status_code=204)
